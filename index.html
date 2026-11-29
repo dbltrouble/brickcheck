@@ -47,6 +47,17 @@ h2{font-size:18px;margin:22px 0 8px}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .row.nowrap{flex-wrap:nowrap}
+.toplink{font-weight:600;text-decoration:none;padding:10px 8px;flex:none}
+.about details{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:0 14px;margin-bottom:10px}
+.about summary{font-weight:700;font-size:17px;padding:14px 0;cursor:pointer}
+.about details[open] summary{border-bottom:1px solid var(--line);margin-bottom:10px}
+.about p,.about li{line-height:1.5}
+.about h3{font-size:16px;margin:16px 0 4px}
+.about ol,.about ul{padding-left:22px}
+.about .tw{overflow-x:auto;margin:10px 0}
+.about table{border-collapse:collapse;width:100%;font-size:14px}
+.about th,.about td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+.about th{background:var(--bg)}
 .grow{flex:1 1 auto;min-width:0}
 input[type=text],input[type=password],input[type=search],input[type=url],textarea,select{width:100%;min-height:46px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
 textarea{min-height:70px;resize:vertical}
@@ -228,7 +239,7 @@ const write = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); retu
 const nc = (a, b) => String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
 
 let store = read(KEY, { inv: {}, deleted: {} }); store.inv = store.inv || {}; store.deleted = store.deleted || {};
-let prefs = Object.assign({ relay: "", appKey: "", source: "rb", theme: "auto", zoom: 1, brighten: true, stickers: false, priceSource: null, view: "auto", status: "all", src: "all", sort: ["color", "name"] }, read(PKEY, {}));
+let prefs = Object.assign({ relay: "", appKey: "", source: "rb", theme: "auto", zoom: 1, brighten: true, stickers: false, stickerParts: false, priceSource: null, view: "auto", status: "all", src: "all", sort: ["color", "name"] }, read(PKEY, {}));
 let syncMeta = Object.assign({ since: 0, lastPush: 0 }, read(MKEY, {}));
 let colors = read(CKEY, null);
 let priceCache = read(PCKEY, {});
@@ -377,20 +388,42 @@ async function fetchSetRB(num) {
   return { set: { num, name: info.name, year: info.year || "", img: info.set_img_url || "", copies: 1 }, items };
 }
 const fetchSet = (num, source) => source === "rb" ? fetchSetRB(num) : source === "bo" ? fetchSetBO(num) : fetchSetBL(num);
+/* BrickLink lists parts with a sticker applied as "counterparts" of the plain part (3068pb0794L next to 3068).
+   The plain line's quantity already covers them, so when counterparts are wanted we swap them in:
+   take the counterpart quantity off its plain part (same group, else same base number and color). */
+const cpBase = no => String(no).replace(/p[bsrx]\d+\w*$/i, "");
+function blEntries(groups, applied) {
+  const regs = [], cps = [];
+  groups.forEach((g, gi) => (g.entries || []).forEach(e => {
+    if (e.is_alternate) return;
+    if (e.is_counterpart) { if (applied) cps.push({ e, gi }); }
+    else regs.push({ e: { ...e }, gi });
+  }));
+  let unpaired = 0;
+  cps.forEach(c => {
+    const ok = r => r.e.quantity > 0 && r.e.item.type === c.e.item.type && r.e.color_id === c.e.color_id;
+    const r = regs.find(x => x.gi === c.gi && ok(x)) || regs.find(x => ok(x) && x.e.item.no === cpBase(c.e.item.no));
+    const take = r ? Math.min(r.e.quantity, c.e.quantity) : 0;
+    if (r) r.e.quantity -= take;
+    unpaired += c.e.quantity - take;
+  });
+  return { list: regs.filter(r => r.e.quantity > 0).map(r => r.e).concat(cps.map(c => c.e)), unpaired };
+}
 async function fetchSetBL(num) {
   await ensureColors();
   const n = encodeURIComponent(num);
   const info = await bl(`items/SET/${n}`);
   const subs = await bl(`items/SET/${n}/subsets?break_minifigs=false&break_subsets=true`);
-  const entries = [];
-  subs.forEach(g => g.entries.forEach(e => { if (!e.is_alternate && !e.is_counterpart) entries.push(e); }));
+  let unpaired = 0;
+  const prep = groups => { const r = blEntries(groups, !!prefs.stickerParts); unpaired += r.unpaired; return r.list; };
+  const entries = prep(subs);
   const figs = entries.filter(e => e.item.type === "MINIFIG");
   const figParts = await Promise.all(figs.map(f => bl(`items/MINIFIG/${encodeURIComponent(f.item.no)}/subsets?break_subsets=true`).catch(() => null)));
   const items = []; let i = 0;
   const mk = (e, qty, fig) => {
     const c = colorOf(e.color_id);
     items.push({
-      id: num + ":" + (i++), src: num, type: e.item.type, no: e.item.no, name: decode(e.item.name),
+      id: num + ":" + (i++), src: num, type: e.item.type, no: e.item.no, name: decode(e.item.name).replace(/\s+-\s+Set\s+\d+(-\d+)?$/i, ""),
       colorId: e.color_id || 0, colorName: e.color_id ? c.n : "", hex: c.h, qty, unit: qty,
       fig: fig ? decode(fig.item.name) : "", figNo: fig ? fig.item.no : "", done: false, miss: 0, t: 0
     });
@@ -399,8 +432,9 @@ async function fetchSetBL(num) {
   figs.forEach((f, k) => {
     const ps = figParts[k];
     if (!ps) { mk(f, f.quantity, f); return; }
-    ps.forEach(g => g.entries.forEach(e => { if (!e.is_alternate && !e.is_counterpart) mk(e, e.quantity * f.quantity, f); }));
+    prep(ps).forEach(e => mk(e, e.quantity * f.quantity, f));
   });
+  if (unpaired) toast(`${unpaired} stickered part${unpaired === 1 ? "" : "s"} couldn’t be matched to a plain part and may be double counted. Check the totals.`);
   const img = info.image_url ? "https:" + String(info.image_url).replace(/^https?:/, "") : imgURL("SET", num, 0);
   return { set: { num, name: decode(info.name), year: info.year_released || "", img, copies: 1 }, items };
 }
@@ -547,7 +581,7 @@ async function priceOne(type, no, color, cond, force) {
   return v;
 }
 /* Brick Owl prices for Rebrickable inventories: Rebrickable supplies the Brick Owl IDs, Brick Owl supplies the 6-month averages. */
-const APP_VERSION = "1.4", APP_VERSION_DATE = "Nov 29, 2026";
+const APP_VERSION = "1.6", APP_VERSION_DATE = "Nov 29, 2026";
 /* Prices can come from Brick Owl ("bo") or BrickLink ("bl") for any inventory. Each element remembers which site its price came from (pS). */
 const showP = () => prefs.priceSource !== "off";
 const pDone = it => it.pT != null && it.pS === prefs.priceSource;
@@ -907,6 +941,7 @@ function render(keepScroll) {
   else if (ui.screen === "inv") app.innerHTML = invHTML(rec);
   else if (ui.screen === "report") app.innerHTML = reportHTML(rec);
   else if (ui.screen === "settings") app.innerHTML = settingsHTML();
+  else if (ui.screen === "about") app.innerHTML = aboutHTML();
   if (!keepScroll) window.scrollTo(0, 0);
 }
 const selectHTML = (id, opts, val, label) => `<select class="mini" id="${id}" aria-label="${label}">${opts.map(([v, l]) => `<option value="${esc(v)}" ${val === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
@@ -914,7 +949,7 @@ const selectHTML = (id, opts, val, label) => `<select class="mini" id="${id}" ar
 function homeHTML() {
   const recs = Object.values(store.inv).sort((a, b) => b.updated - a.updated);
   return `
-  <div class="row nowrap"><div class="titlebox"><h1>BrickCheck</h1>${syncChip()}</div><button class="btn small" data-act="settings">Settings</button></div>
+  <div class="row nowrap"><div class="titlebox"><h1>BrickCheck</h1>${syncChip()}</div><a href="#" class="toplink" data-act="about">About</a><button class="btn small" data-act="settings">Settings</button></div>
   <p class="sub">Inventory used LEGO sets against ${SRC_NAME[prefs.source]} inventories. Progress saves as you tap${relayOn() ? " and syncs across your devices" : ""}.</p>
   <div class="card">
     <div class="row">
@@ -942,6 +977,217 @@ function homeHTML() {
     </button><button class="setdel" data-act="delhome" data-id="${esc(r.id)}" aria-label="Delete inventory"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13M10 11v5M14 11v5"/></svg></button></div>`; }).join("") : `<p class="sub">No inventories yet. Enter a set number above.</p>`}`;
 }
 
+function aboutHTML() {
+  return `
+  <div class="row noprint"><button class="btn small" data-act="home">← Back</button></div>
+  <h1>About BrickCheck</h1>
+  <p class="sub">How the app works, where its information comes from, and background on the three sites it uses. Tap a heading to open it.</p>
+  <div class="about">
+
+  <details open><summary>How BrickCheck works</summary>
+    <p>BrickCheck compares a used LEGO set with the set’s official parts list, one element at a time, then tells you what’s missing and roughly what replacements cost.</p>
+    <ol>
+      <li><b>Start an inventory.</b> Enter a set number. A plain number like 9472 becomes 9472-1, the first version of that set number (a few numbers have -2, -3 versions). The parts list downloads from the inventory source chosen in Settings, and each inventory keeps that source permanently.</li>
+      <li><b>Check elements.</b> Each card is one element. Tap Complete when you’ve found them all, or Missing once for each piece you can’t find. If a set is mostly there, tick “Start with every element marked Complete” and only mark what’s missing.</li>
+      <li><b>Read the Missing pieces report.</b> It lists what’s missing, with replacement prices. Its list button matches the inventory’s source: it copies a BrickLink wanted list or a Rebrickable list to paste, or sends the missing pieces straight to a Brick Owl wishlist.</li>
+      <li><b>Combine sets.</b> “Add set to lot” inventories several sets together. Adding the same set number again adds another copy to the quantities.</li>
+      <li><b>Sync.</b> Every tap saves on the device. With the relay connected, inventories also sync to your other devices.</li>
+    </ol>
+  </details>
+
+  <details><summary>Where the information comes from</summary>
+    <p>The app never talks to the three sites directly. It asks your Cloudflare relay, which holds your keys, adds them to each request and passes the answer back. That keeps your keys out of the app and off your devices.</p>
+    <div class="tw"><table>
+      <tr><th>Inventory source</th><th>Parts list and counts</th><th>Names, part numbers, colors</th><th>Pictures</th><th>Minifigures</th></tr>
+      <tr><td>BrickLink</td><td>BrickLink</td><td>BrickLink</td><td>BrickLink</td><td>Broken into parts from BrickLink’s figure inventories</td></tr>
+      <tr><td>Brick Owl</td><td>Brick Owl</td><td>Rebrickable, matched by Brick Owl ID</td><td>Rebrickable, or a gray square</td><td>Parts from Brick Owl. Names found by comparing each figure’s parts with Rebrickable’s figures</td></tr>
+      <tr><td>Rebrickable</td><td>Rebrickable</td><td>Rebrickable</td><td>Rebrickable</td><td>Broken into parts from Rebrickable’s figure inventories</td></tr>
+    </table></div>
+    <p><b>Prices</b> are separate. They come from BrickLink or Brick Owl, whichever Settings names, for any inventory. To price an element on the other site, the app translates its part and color numbers, using Rebrickable’s cross-references or Brick Owl’s ID lookup. An element that can’t be translated shows n/a.</p>
+    <p><b>Brick Owl inventories</b> come back as Brick Owl IDs and quantities only. A part Rebrickable has no Brick Owl ID for shows as “BO-” plus the Brick Owl number, with a gray square. Stickered parts are the usual cause, because Rebrickable doesn’t list them as separate parts. These still count and can still be priced from Brick Owl.</p>
+    <p><b>Left out of every inventory:</b></p>
+    <ul>
+      <li>Spare pieces LEGO adds to the bag.</li>
+      <li>Alternates. When a site lists interchangeable substitutes, the main part is kept.</li>
+      <li>Sticker sheets, unless you turn them on in Settings.</li>
+      <li>BrickLink stickered parts, unless you turn them on in Settings. Off, they show as the plain part.</li>
+    </ul>
+  </details>
+
+  <details><summary>What each site can and can’t give BrickCheck</summary>
+    <h3>BrickLink</h3>
+    <p><b>Needs:</b> the four BrickLink keys on the relay (BrickLink gives API keys to registered sellers only).</p>
+    <p><b>Gives:</b></p>
+    <ul>
+      <li>Complete set inventories with names and BrickLink part and color numbers.</li>
+      <li>Minifigure breakdowns.</li>
+      <li>Stickered parts, listed as “counterparts”.</li>
+      <li>Alternates.</li>
+      <li>Catalog pictures.</li>
+      <li>Six-month average sold prices, new and used, in dollars.</li>
+    </ul>
+    <p><b>Doesn’t give:</b> LEGO’s official element IDs.</p>
+    <p><b>Limit:</b> 5,000 calls a day. Pricing one element takes two calls (new and used), so pricing a 700-element set uses about 1,400. Prices are kept for 14 days so they aren’t fetched again.</p>
+    <h3>Brick Owl</h3>
+    <p><b>Needs:</b> your Brick Owl key (BO_KEY), plus Rebrickable for names and pictures.</p>
+    <p><b>Gives:</b></p>
+    <ul>
+      <li>Set inventories as Brick Owl IDs and quantities, with alternate groups marked.</li>
+      <li>ID lookups between Brick Owl, BrickLink and LEGO design numbers.</li>
+      <li>Six-month average prices, new and used, in pounds.</li>
+    </ul>
+    <p><b>Doesn’t give, with your current key:</b> names, part numbers or pictures. Those come from Brick Owl’s catalog lookup, which needs Brick Owl’s approval and returns “Access Denied” until then. Its price averages also don’t say whether they come from sales or asking prices.</p>
+    <p><b>Limits:</b> about 1,000 inventory calls a day, and a set uses roughly 15 because each minifigure is a separate call. About 2,000 price calls a day.</p>
+    <h3>Rebrickable</h3>
+    <p><b>Needs:</b> your Rebrickable key (RB_KEY).</p>
+    <p><b>Gives:</b></p>
+    <ul>
+      <li>Set inventories with names, pictures and colors.</li>
+      <li>Minifigure parts.</li>
+      <li>Cross-references to BrickLink and Brick Owl part and color numbers, which is what lets the app combine the three sites.</li>
+    </ul>
+    <p><b>Doesn’t give:</b> prices. It also doesn’t list stickered parts separately: a set’s stickers appear as one sticker sheet.</p>
+    <p><b>Limits:</b> Rebrickable slows down rapid requests, so the app waits and retries.</p>
+  </details>
+
+  <details><summary>Where the pictures come from</summary>
+    <ul>
+      <li><b>BrickLink inventories:</b> BrickLink’s catalog pictures, built from the item type, part number and color. Stickered parts show the sticker.</li>
+      <li><b>Rebrickable and Brick Owl inventories:</b> Rebrickable’s pictures, mostly computer renders of each part in its color.</li>
+      <li><b>Gray square:</b> no picture is available. For Brick Owl inventories, the part didn’t match Rebrickable. Brick Owl’s own pictures need catalog approval, and its terms don’t clearly allow other apps to show them.</li>
+      <li><b>Blank space where a picture should be:</b> the site has no picture of that part in that color.</li>
+      <li><b>“Brighten dark elements”</b> in Settings lightens pictures of black and other dark colors on screen only.</li>
+    </ul>
+  </details>
+
+  <details><summary>Prices</summary>
+    <ul>
+      <li><b>BrickLink:</b> six-month average sold price, new and used, in US dollars.</li>
+      <li><b>Brick Owl:</b> six-month average, new and used, converted from pounds at the day’s European Central Bank rate (via the Frankfurter service, checked twice a day). If that service is down, an approximate rate of 1.34 is used.</li>
+      <li><b>Which elements get prices:</b> a BrickLink inventory priced from BrickLink shows a price on every element. Any other combination prices only the elements marked Missing, which saves daily calls.</li>
+      <li><b>Freshness:</b> prices are kept on each device for 14 days. Refresh prices fetches new ones.</li>
+      <li><b>“Used” amount on the home screen:</b> the missing pieces valued at used prices.</li>
+      <li><b>Treat prices as a rough guide.</b> Averages blend conditions and sellers, and rarely sold parts can be noisy. A part averaging a penny still costs shipping, and many stores have order minimums.</li>
+    </ul>
+  </details>
+
+  <details><summary>Parts, elements, pieces and other terms</summary>
+    <div class="tw"><table>
+      <tr><th>Term</th><th>Meaning</th></tr>
+      <tr><td>Part</td><td>A shape, in any color. Also called a design or mold. Example: 3068, Tile 2 × 2.</td></tr>
+      <tr><td>Element</td><td>A part in one specific color, and print or sticker if it has one. LEGO gives each element its own 6–7 digit ID; 300121 is the red 2 × 4 brick. In BrickCheck, an element is one card: one part in one color from one set, and from one minifigure if it belongs to one.</td></tr>
+      <tr><td>Piece</td><td>One physical object. “4 pieces missing, 2 elements affected” means two cards are short a combined four pieces.</td></tr>
+      <tr><td>Minifigure</td><td>An assembled figure. BrickCheck lists its parts separately, labeled with the figure’s name. The Element source filter shows set or minifigure elements alone.</td></tr>
+      <tr><td>Printed part</td><td>A part with a pattern printed at the factory. Part numbers usually carry “pb” on BrickLink and “pr” on Rebrickable.</td></tr>
+      <tr><td>Stickered part</td><td>A plain part with a sticker applied. BrickLink calls it a counterpart and catalogs it as its own item, for example 3068pb0794L, with “(Sticker)” in the name. Brick Owl lists stickered parts separately too. Rebrickable lists the plain part plus the sticker sheet.</td></tr>
+      <tr><td>Sticker sheet</td><td>A set’s whole sheet of stickers, counted as one item.</td></tr>
+      <tr><td>Alternate</td><td>A substitute the site says can stand in for a part. Only one is needed.</td></tr>
+      <tr><td>Extra or spare</td><td>Additional small pieces LEGO packs in case one is lost. Not counted.</td></tr>
+      <tr><td>Mold variant</td><td>The same part in a slightly different mold. Sites number these differently: the 1 × 1 round brick is 3062 on BrickLink and Brick Owl, and 3062b on Rebrickable.</td></tr>
+      <tr><td>Brick Owl ID (BOID)</td><td>Brick Owl’s item number: a base number, then a dash and a color number, like 44980-38.</td></tr>
+      <tr><td>Brick Owl item</td><td>Something in a Brick Owl inventory that has no color and no parts list. The app can’t tell what it is.</td></tr>
+    </table></div>
+  </details>
+
+  <details><summary>Color families (the color chips)</summary>
+    <p>The first row of chips filters by color family, and the second row by exact color. The number on a chip is how many elements in it are still unchecked, and a check mark means all are done.</p>
+    <p>Families come from the words in a color’s name, so one color can be in two families. Trans-Red appears under both Trans and Red. Words like “Reddish” and “Bluish” are ignored, so Reddish Brown is only Brown and Light Bluish Gray is only Gray.</p>
+    <div class="tw"><table>
+      <tr><th>Family</th><th>Includes (examples)</th></tr>
+      <tr><td>Black</td><td>Black, and Trans-Black</td></tr>
+      <tr><td>Blue</td><td>Blue, Dark Blue, Medium Blue, Medium Azure, Dark Turquoise, Sand Blue, Light Aqua</td></tr>
+      <tr><td>Brown</td><td>Brown, Reddish Brown, Dark Brown, Tan, Dark Tan, and brass and bronze colors</td></tr>
+      <tr><td>Gray</td><td>Light and Dark Bluish Gray, Light and Dark Gray, Pearl Dark Gray, Flat Silver, titanium and pewter colors</td></tr>
+      <tr><td>Green</td><td>Green, Dark Green, Bright Green, Lime, Olive Green, Sand Green, Yellowish Green</td></tr>
+      <tr><td>Orange</td><td>Orange, Dark Orange, Bright Light Orange, Copper</td></tr>
+      <tr><td>Pink</td><td>Pink, Bright Pink, Dark Pink, Coral, and salmon and rose colors</td></tr>
+      <tr><td>Purple</td><td>Purple, Dark Purple, Medium Lavender, Magenta, and violet colors</td></tr>
+      <tr><td>Red</td><td>Red, Dark Red, Rust</td></tr>
+      <tr><td>Trans</td><td>Every transparent color, which also appears under its base family</td></tr>
+      <tr><td>White</td><td>White, Glow In Dark White</td></tr>
+      <tr><td>Yellow</td><td>Yellow, Bright Light Yellow, and the golds: Pearl Gold, Metallic Gold, Chrome Gold, Flat Dark Gold</td></tr>
+      <tr><td>Other</td><td>Anything that fits nowhere else, mainly skin tones (Nougat, Medium Nougat, Light Nougat)</td></tr>
+    </table></div>
+    <p>Items with no color, such as some Brick Owl items, aren’t in any family.</p>
+  </details>
+
+  <details><summary>Color names and numbers across the sites</summary>
+    <p>The same color goes by different names and numbers depending on who you ask:</p>
+    <ul>
+      <li><b>LEGO</b> uses official names that fans rarely use, such as Medium Stone Grey for what most sites call Light Bluish Gray.</li>
+      <li><b>BrickLink</b> has its own names and numbers. They’re the standard most buyers and sellers use.</li>
+      <li><b>Rebrickable</b> uses names close to BrickLink’s, with numbers based on LDraw, the free LEGO design library.</li>
+      <li><b>Brick Owl</b> has its own color numbers and a mix of naming styles. Most colors match BrickLink (Pearl Gold, Reddish Brown, Tan). But the bluish grays use LEGO-style names (Medium Stone Gray, Dark Stone Gray), transparent colors are spelled out (Transparent Red, and plain Transparent for Trans-Clear), and skin tones use older “Flesh” names (Flesh for Nougat, Medium Dark Flesh for Medium Nougat).</li>
+    </ul>
+    <p><b>What BrickCheck shows:</b> BrickLink inventories use BrickLink’s names. Rebrickable and Brick Owl inventories use Rebrickable’s names, because Brick Owl colors are translated through Rebrickable.</p>
+    <div class="tw"><table>
+      <tr><th>BrickLink and Rebrickable name</th><th>LEGO official</th><th>BrickLink #</th><th>Rebrickable #</th><th>Brick Owl name (#)</th></tr>
+      <tr><td>Black</td><td>Black</td><td>11</td><td>0</td><td>Black (38)</td></tr>
+      <tr><td>White</td><td>White</td><td>1</td><td>15</td><td>White (92)</td></tr>
+      <tr><td>Red</td><td>Bright Red</td><td>5</td><td>4</td><td>Red (81)</td></tr>
+      <tr><td>Blue</td><td>Bright Blue</td><td>7</td><td>1</td><td>Blue (39)</td></tr>
+      <tr><td>Yellow</td><td>Bright Yellow</td><td>3</td><td>14</td><td>Yellow (93)</td></tr>
+      <tr><td>Tan</td><td>Brick Yellow</td><td>2</td><td>19</td><td>Tan (89)</td></tr>
+      <tr><td>Reddish Brown</td><td>Reddish Brown</td><td>88</td><td>70</td><td>Reddish Brown (82)</td></tr>
+      <tr><td>Light Bluish Gray</td><td>Medium Stone Grey</td><td>86</td><td>71</td><td>Medium Stone Gray (64)</td></tr>
+      <tr><td>Dark Bluish Gray</td><td>Dark Stone Grey</td><td>85</td><td>72</td><td>Dark Stone Gray (50)</td></tr>
+      <tr><td>Light Gray (old)</td><td>Grey</td><td>9</td><td>7</td><td>Light Gray (66)</td></tr>
+      <tr><td>Dark Gray (old)</td><td>Dark Grey</td><td>10</td><td>8</td><td>Dark Gray (53)</td></tr>
+      <tr><td>Pearl Gold</td><td>Warm Gold</td><td>115</td><td>297</td><td>Pearl Gold (120)</td></tr>
+      <tr><td>Flat Silver</td><td>Silver Metallic</td><td>95</td><td>179</td><td>Flat Silver (117)</td></tr>
+      <tr><td>Nougat</td><td>Nougat</td><td>28</td><td>92</td><td>Flesh (6)</td></tr>
+      <tr><td>Medium Nougat</td><td>Medium Nougat</td><td>150</td><td>84</td><td>Medium Dark Flesh (74)</td></tr>
+      <tr><td>Trans-Clear</td><td>Transparent</td><td>12</td><td>47</td><td>Transparent (97)</td></tr>
+    </table></div>
+    <p><b>Old grays vs. new grays:</b> around 2004 LEGO replaced its old Light Gray and Dark Gray with the bluish grays. They’re different colors, so on older sets check grays carefully; a lot may mix old and new.</p>
+    <p><b>Full translation tables:</b> Rebrickable’s Colors page (rebrickable.com/colors) and Brick Owl’s LEGO Colors page (brickowl.com/colors) each match every color across LEGO, LDraw, BrickLink, Rebrickable and Brick Owl.</p>
+  </details>
+
+  <details><summary>Choosing a source: rules of thumb</summary>
+    <p>These are general community views, not hard rules.</p>
+    <ul>
+      <li><b>BrickLink</b> (the default) is the largest marketplace, and its catalog is the most closely checked by volunteer editors. It’s the strongest for printed parts, stickered variants, mold variations and older sets, and its prices come from actual sales.</li>
+      <li><b>Brick Owl</b> sometimes has inventories for brand-new sets sooner. For modern sets (roughly 2010 on), its inventories are generally on par with BrickLink’s. Older or obscure sets are more likely to have gaps or missing minifigure breakdowns. In BrickCheck it relies on Rebrickable for names and pictures.</li>
+      <li><b>Rebrickable</b> is built for cross-referencing and rebuilding rather than buying and selling. It has good pictures and lists stickers as sheets.</li>
+      <li><b>Sticker-heavy or vintage sets:</b> double-check against BrickLink.</li>
+      <li><b>Availability:</b> many sellers sync their stock between BrickLink and Brick Owl, so what you can buy largely overlaps.</li>
+      <li><b>A common claim that’s only partly true:</b> that Brick Owl uses LEGO’s official color names. Its grays, transparent colors and skin tones lean toward LEGO-style names, while most other colors match BrickLink.</li>
+    </ul>
+  </details>
+
+  <details><summary>Searching, filtering and sorting</summary>
+    <ul>
+      <li><b>Search</b> matches part number, name, color and minifigure. Words separated by spaces must all match. It also understands OR, NOT, parentheses, "exact phrases", and -word (same as NOT word).</li>
+      <li><b>Show</b> narrows the list to elements still to check, Missing, or Complete.</li>
+      <li><b>Element source</b> narrows it to the set’s elements or the minifigures’ elements.</li>
+      <li><b>Sorting</b> takes up to three levels, by color, name, part number, quantity, or used or new value.</li>
+      <li><b>Grid or List, and Zoom,</b> change the layout and size.</li>
+      <li><b>Refresh checked status</b> updates a filtered list after you mark elements, so ones you just finished drop out of a “To check” view.</li>
+    </ul>
+  </details>
+
+  <details><summary>Sync, settings and backups</summary>
+    <ul>
+      <li><b>Inventories sync</b> between devices through the relay. Changes merge element by element, and the most recent tap wins.</li>
+      <li><b>Settings stay on each device:</b> inventory source, prices, appearance and sticker options. Set them on each device you use.</li>
+      <li><b>Your keys</b> live only on the relay as Cloudflare secrets.</li>
+      <li><b>Backups:</b> “Save backup file” in Settings makes a copy you control. “Restore from backup” merges it back.</li>
+      <li><b>Version:</b> the number is at the bottom of Settings. If it looks out of date, reload the page.</li>
+    </ul>
+  </details>
+
+  <details><summary>Known limits</summary>
+    <ul>
+      <li><b>Brick Owl inventories:</b> stickered parts and parts Rebrickable can’t match show Brick Owl numbers and gray squares.</li>
+      <li><b>Stickered parts option:</b> applies only to BrickLink inventories started after you turn it on.</li>
+      <li><b>Daily call limits:</b> pricing big sets several times a day can hit them. Cached prices help.</li>
+      <li><b>Prices</b> are averages, not quotes.</li>
+      <li><b>Mold variants and color names</b> differ between sites, so the same element can look different from one source to another.</li>
+    </ul>
+  </details>
+  </div>`;
+}
+
 function settingsHTML() {
   return `
   <div class="row noprint"><button class="btn small" data-act="home">← Back</button></div>
@@ -957,6 +1203,8 @@ function settingsHTML() {
   <div class="card">
     <span class="seg">${[["bl", "BrickLink"], ["bo", "Brick Owl"], ["rb", "Rebrickable"]].map(([v, l]) => `<button data-act="source" data-v="${v}" class="${prefs.source === v ? "on" : ""}">${l}</button>`).join("")}</span>
     <p class="sub" style="margin:8px 0 0;font-size:14px">Where the element list for a new inventory comes from. Each inventory keeps the source it started with. Brick Owl supplies the list and counts, and Rebrickable supplies names and pictures, so it needs both on the relay. Parts Rebrickable doesn’t recognize show Brick Owl numbers only.</p>
+    <div class="row" style="margin-top:12px"><button class="btn small ${prefs.stickerParts ? "primary" : ""}" data-act="stickerparts">${prefs.stickerParts ? "✓ " : ""}BrickLink: show stickered parts with stickers applied</button></div>
+    <p class="sub" style="margin:8px 0 0;font-size:14px">When on, a new BrickLink inventory lists each stickered part separately, with its sticker pattern and picture, in place of the plain part (for example, two 3068 tiles with different stickers instead of one 3068 ×4). When off, stickered parts show as the plain part. Applies to inventories you start after changing it. Brick Owl inventories already list stickered parts separately.</p>
   </div>
   <h2>Prices</h2>
   <div class="card">
@@ -1139,7 +1387,7 @@ function reportHTML(rec) {
     <button class="btn small" data-act="back">← Inventory</button>
     <div class="sorts" id="sorts">${sortSelects()}</div>
     <span class="grow"></span>
-    <button class="btn small" data-act="wanted">${isBL(rec) ? "Copy BrickLink wanted list" : "Copy list for Rebrickable"}</button>
+    <button class="btn small" data-act="wanted">${isBL(rec) ? "Copy BrickLink wanted list" : rec.source === "bo" ? "Send list to Brick Owl" : "Copy list for Rebrickable"}</button>
     <button class="btn small primary" data-act="print">Print</button>
   </div>
   <h1>Missing pieces</h1>
@@ -1200,12 +1448,14 @@ document.addEventListener("click", async e => {
     case "open": openRec(el.dataset.id); loadPricesAny(el.dataset.id); break;
     case "home": ui.screen = "home"; ui.error = ""; ui.setMsg = ""; render(); break;
     case "settings": ui.screen = "settings"; render(); break;
+    case "about": ui.screen = "about"; render(); window.scrollTo(0, 0); break;
     case "back": ui.screen = "inv"; render(); break;
     case "report": ui.screen = "report"; render(); loadPricesAny(rec.id); break;
     case "print": window.print(); break;
     case "view": prefs.view = el.dataset.v; savePrefs(); render(true); break;
     case "pricesrc": prefs.priceSource = el.dataset.v; savePrefs(); render(true); break;
     case "stickers": prefs.stickers = !prefs.stickers; savePrefs(); render(true); break;
+    case "stickerparts": prefs.stickerParts = !prefs.stickerParts; savePrefs(); render(true); break;
     case "refresh": renderChips(); renderList(); break;
     case "resetfilters":
       ui.q = ""; ui.fam = "all"; ui.color = "all"; ui.setf = "all"; prefs.status = "all"; prefs.src = "all"; savePrefs(); render(true); break;
@@ -1279,6 +1529,20 @@ document.addEventListener("click", async e => {
     }
     case "import": $("#importfile").click(); break;
     case "wanted": {
+      if (rec.source === "bo") {   // Brick Owl's documented way for tools to fill a wishlist: POST {"items":[{"boid","qty"}]} to /addtowishlist
+        const q = new Map();
+        liveItems(rec).filter(i => i.miss > 0).forEach(i => {
+          const b = i.bb ? i.bb + (i.bc !== "" && i.bc != null ? "-" + i.bc : "") : /^BO-/.test(i.no) ? i.no.slice(3) : "";
+          if (b) q.set(b, (q.get(b) || 0) + i.miss);
+        });
+        if (!q.size) { toast("Nothing is marked missing."); break; }
+        const f = document.createElement("form"); f.method = "POST"; f.action = "https://www.brickowl.com/addtowishlist"; f.target = "_blank";
+        const inp = document.createElement("input"); inp.type = "hidden"; inp.name = "data";
+        inp.value = JSON.stringify({ items: [...q].map(([boid, n]) => ({ boid, qty: String(n) })) });
+        f.appendChild(inp); document.body.appendChild(f); f.submit(); f.remove();
+        toast("Opening Brick Owl. Sign in there if asked, then choose a wishlist.");
+        break;
+      }
       if (!isBL(rec)) {
         const csv = ["Part,Color,Quantity"].concat(liveItems(rec).filter(i => i.miss > 0 && i.type === "PART" && !/^BO-/.test(i.no)).map(i => `${i.no},${i.colorId},${i.miss}`)).join("\n");
         try { await navigator.clipboard.writeText(csv); toast("Copied. On Rebrickable, create a new list and import it."); }
