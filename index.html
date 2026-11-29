@@ -246,7 +246,11 @@ function darkClass(hex) {
   const L = (0.2126 * (n >> 16 & 255) + 0.7152 * (n >> 8 & 255) + 0.0722 * (n & 255)) / 255;
   return L < 0.14 ? "dk2" : L < 0.32 ? "dk1" : "";
 }
-if (prefs.priceSource == null) prefs.priceSource = prefs.prices === false ? "off" : "bo";   // carries over the older on/off setting
+if (prefs.priceSource == null) prefs.priceSource = prefs.prices === false ? "off" : "bl";   // carries over the older on/off setting
+if (prefs.defaultsV !== 3) {   // one time: BrickLink becomes the selected inventory source and price source on every device (a price source of Off is kept)
+  prefs.source = "bl"; if (prefs.priceSource !== "off") prefs.priceSource = "bl";
+  prefs.defaultsV = 3; write(PKEY, prefs);
+}
 const isSticker = it => /^sticker\b/i.test(it.name || "");
 const liveItems = rec => prefs.stickers ? rec.items : rec.items.filter(i => !isSticker(i));
 const SORTS = [["color", "Color"], ["name", "Name"], ["num", "Part #"], ["qty", "Quantity"], ["vu", "Used Value"], ["vn", "New Value"]];
@@ -327,7 +331,7 @@ async function ensureColors() {
 const colorOf = id => (colors && colors.m[id]) || { n: id ? "Color " + id : "", h: "cccccc" };
 
 const isBL = rec => (rec.source || "bl") === "bl";
-const SRC_NAME = { rb: "Rebrickable", bl: "BrickLink" };
+const SRC_NAME = { rb: "Rebrickable", bl: "BrickLink", bo: "Brick Owl" };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function rb(path) {
   for (let a = 0; a < 5; a++) {
@@ -372,7 +376,7 @@ async function fetchSetRB(num) {
   }
   return { set: { num, name: info.name, year: info.year || "", img: info.set_img_url || "", copies: 1 }, items };
 }
-const fetchSet = (num, source) => source === "rb" ? fetchSetRB(num) : fetchSetBL(num);
+const fetchSet = (num, source) => source === "rb" ? fetchSetRB(num) : source === "bo" ? fetchSetBO(num) : fetchSetBL(num);
 async function fetchSetBL(num) {
   await ensureColors();
   const n = encodeURIComponent(num);
@@ -403,7 +407,7 @@ async function fetchSetBL(num) {
 
 async function startInventory(raw, label, allComplete) {
   if (!relayOn()) throw new Error("Connect the relay in Settings first.");
-  const source = prefs.source === "bl" ? "bl" : "rb";
+  const source = prefs.source === "bo" ? "bo" : prefs.source === "rb" ? "rb" : "bl";
   const { set, items } = await fetchSet(normSet(raw), source);
   if (allComplete) {   // only for brand-new inventories: begin with everything Complete, then subtract what's missing
     const t = Date.now();
@@ -429,6 +433,110 @@ async function addToLot(id, raw) {
   return "set";
 }
 
+/* ---------- Brick Owl inventories ----------
+   Brick Owl's set inventory gives only IDs and counts (no names, part numbers or pictures), so the list and quantities come from Brick Owl
+   and Rebrickable supplies the names and pictures by matching Brick Owl part IDs. Parts Rebrickable can't match keep Brick Owl numbers only. */
+const PH_IMG = "data:image/svg+xml;utf8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" rx="8" fill="#888" opacity=".25"/></svg>');
+async function bo(path) {
+  const d = await relay("/bo/" + path);
+  if (d && d.error) throw new Error(/denied/i.test(String(d.error)) ? "Brick Owl refused the request (access denied). Check your Brick Owl key on the relay." : typeof d.error === "string" ? d.error : "Brick Owl error");
+  return d || {};
+}
+const boSplit = id => { const [base, color] = String(id).split("-"); return { base, color: color == null ? "" : color }; };
+async function boInventory(boid) { const d = await bo("catalog/inventory?boid=" + encodeURIComponent(boid)); return Array.isArray(d.inventory) ? d.inventory : []; }
+function boDedupe(list) {   // alternates share an alt_link number and only one of them is needed, so keep the first of each group
+  const seen = new Set(), out = [];
+  for (const e of list) { const g = String(e.alt_link || 0); if (g !== "0") { if (seen.has(g)) continue; seen.add(g); } out.push(e); }
+  return out;
+}
+async function mapLimit(arr, n, fn) {
+  const out = new Array(arr.length); let next = 0;
+  await Promise.all(Array.from({ length: Math.min(n, arr.length) }, async () => { while (next < arr.length) { const k = next++; out[k] = await fn(arr[k], k); } }));
+  return out;
+}
+async function boDictionary(num, cm) {   // Brick Owl part ID + color -> Rebrickable part number, name, picture
+  const rows = await rbAll(`sets/${encodeURIComponent(num)}/parts/?page_size=1000&inc_part_details=1&inc_minifig_parts=1`);
+  const exact = {}, byBase = {};
+  for (const r of rows) {
+    const p = r.part || {}, ids = p.external_ids && p.external_ids.BrickOwl;
+    if (!ids || !ids.length) continue;
+    const bc = r.color ? cm.bo[r.color.id] : null;
+    for (const b of ids.map(String)) {
+      byBase[b] = byBase[b] || { no: p.part_num, name: p.name };
+      if (bc != null) exact[b + "-" + bc] = { no: p.part_num, name: p.name, img: p.part_img_url || "" };
+    }
+  }
+  return { exact, byBase };
+}
+async function boFigNames(num, boFigs, cm) {   // match Brick Owl minifigures to Rebrickable's by comparing their parts; returns { boid: { name, num } }
+  const n = encodeURIComponent(num), figs = await rbAll(`sets/${n}/minifigs/?page_size=1000`);
+  const rbFigs = await mapLimit(figs, 3, async f => {
+    try {
+      const ps = await rbAll(`minifigs/${encodeURIComponent(f.set_num)}/parts/?page_size=1000&inc_part_details=1`);
+      const keys = new Set();
+      for (const r of ps) { if (r.is_spare) continue; const ids = r.part && r.part.external_ids && r.part.external_ids.BrickOwl, bc = r.color ? cm.bo[r.color.id] : null; if (ids && bc != null) ids.forEach(b => keys.add(String(b) + "-" + bc)); }
+      return { name: f.set_name, num: f.set_num, keys };
+    } catch (e) { return null; }
+  });
+  const pairs = [];
+  for (const bf of boFigs) for (const rf of rbFigs) {
+    if (!rf || !bf.keys.size || !rf.keys.size) continue;
+    let inter = 0; bf.keys.forEach(k => { if (rf.keys.has(k)) inter++; });
+    const score = inter / (bf.keys.size + rf.keys.size - inter);
+    if (score >= 0.5) pairs.push({ bf, rf, score });
+  }
+  pairs.sort((x, y) => y.score - x.score);
+  const out = {}, usedRb = new Set();
+  for (const { bf, rf } of pairs) { if (out[bf.boid] || usedRb.has(rf.num)) continue; out[bf.boid] = { name: rf.name, num: rf.num }; usedRb.add(rf.num); }
+  return out;
+}
+async function fetchSetBO(num) {
+  const idl = await bo(`catalog/id_lookup?id=${encodeURIComponent(num)}&type=Set&id_type=set_number`);
+  const setBoid = idl.boids && idl.boids[0];
+  if (!setBoid) throw new Error("Brick Owl has no set with that number.");
+  const raw = boDedupe(await boInventory(boSplit(setBoid).base));
+  if (!raw.length) throw new Error("Brick Owl returned no parts for that set.");
+  const cm = await ensureColorMaps();
+  const loose = raw.filter(e => boSplit(e.boid).color !== ""), others = raw.filter(e => boSplit(e.boid).color === "");
+  const subs = await mapLimit(others, 3, async e => { try { return { e, inv: boDedupe(await boInventory(boSplit(e.boid).base)) }; } catch (err) { return { e, inv: [] }; } });
+  let dict = null, info = null;
+  try { dict = await boDictionary(num, cm); } catch (e) {}
+  try { info = await rb(`sets/${encodeURIComponent(num)}/`); } catch (e) {}
+  let figNames = {};
+  const figSubs = subs.filter(x => x.inv.some(z => boSplit(z.boid).color !== ""));
+  if (figSubs.length) {
+    try {
+      const boFigs = figSubs.map(x => { const keys = new Set(); x.inv.forEach(z => { const { base, color } = boSplit(z.boid); if (color !== "") keys.add(base + "-" + color); }); return { boid: boSplit(x.e.boid).base, keys }; });
+      figNames = await boFigNames(num, boFigs, cm);
+    } catch (e) {}
+  }
+  const items = []; let i = 0;
+  const mkPart = (e, mult, fig) => {
+    const { base, color } = boSplit(e.boid), q = (Number(e.quantity) || 0) * mult;
+    const hit = dict && dict.exact[base + "-" + color], nm = dict && dict.byBase[base];
+    const rbc = cm.rbOfBO[color], col = rbc != null ? cm.names[rbc] : null;
+    items.push({
+      id: num + ":" + (i++), src: num, type: "PART", no: hit ? hit.no : nm ? nm.no : "BO-" + base, name: hit ? hit.name : nm ? nm.name : "Brick Owl part " + base,
+      colorId: rbc != null ? rbc : 0, colorName: col ? col.n : "Brick Owl color " + color, hex: col ? col.h : "cccccc", img: hit && hit.img ? hit.img : PH_IMG,
+      qty: q, unit: q, fig: fig ? fig.name : "", figNo: fig ? fig.no : "", done: false, miss: 0, t: 0, bb: base, bc: color
+    });
+  };
+  loose.forEach(e => mkPart(e, 1, null));
+  for (const { e, inv } of subs) {
+    const { base } = boSplit(e.boid), qty = Number(e.quantity) || 1, parts = inv.filter(z => boSplit(z.boid).color !== "");
+    if (parts.length) {
+      const m = figNames[base], fig = { name: m ? m.name : "Minifigure (Brick Owl " + base + ")", no: m ? m.num : "BO-" + base };
+      parts.forEach(z => mkPart(z, qty, fig));
+    } else {
+      items.push({ id: num + ":" + (i++), src: num, type: "GEAR", no: "BO-" + base, name: "Brick Owl item " + base, colorId: 0, colorName: "", hex: "cccccc", img: PH_IMG,
+        qty, unit: qty, fig: "", figNo: "", done: false, miss: 0, t: 0 });
+    }
+  }
+  const unk = items.filter(x => /^BO-/.test(x.no)).length;
+  if (unk) toast(`${unk} of ${items.length} elements aren’t in Rebrickable’s data and show Brick Owl numbers only.`);
+  return { set: { num, name: info ? info.name : "Set " + num, year: info && info.year ? info.year : "", img: info && info.set_img_url ? info.set_img_url : imgURL("SET", num, 0), copies: 1 }, items };
+}
+
 /* ---------- prices ---------- */
 async function priceOne(type, no, color, cond, force) {
   const k = `${type}|${no}|${color}|${cond}`, c = priceCache[k];
@@ -439,8 +547,15 @@ async function priceOne(type, no, color, cond, force) {
   return v;
 }
 /* Brick Owl prices for Rebrickable inventories: Rebrickable supplies the Brick Owl IDs, Brick Owl supplies the 6-month averages. */
-const APP_VERSION = "1.1", APP_VERSION_DATE = "Nov 29, 2026";
-const showP = rec => isBL(rec) ? prefs.priceSource !== "off" : prefs.priceSource === "bo";
+const APP_VERSION = "1.4", APP_VERSION_DATE = "Nov 29, 2026";
+/* Prices can come from Brick Owl ("bo") or BrickLink ("bl") for any inventory. Each element remembers which site its price came from (pS). */
+const showP = () => prefs.priceSource !== "off";
+const pDone = it => it.pT != null && it.pS === prefs.priceSource;
+const pv = (it, f) => pDone(it) ? it[f] : null;
+function normPS() {   // prices saved before this version: BrickLink inventories used BrickLink, Rebrickable inventories used Brick Owl
+  for (const rec of Object.values(store.inv)) for (const it of rec.items || []) if (it.pT != null && it.pS == null) it.pS = isBL(rec) ? "bl" : "bo";
+}
+normPS();
 let fxCache = read("brickcheck:fx", null);
 async function getFx() {
   if (fxCache && Date.now() - fxCache.t < 12 * 3600e3) return fxCache;
@@ -450,15 +565,23 @@ async function getFx() {
   } catch (e) {}
   return fxCache || { rate: 1.34, approx: true, t: Date.now() };
 }
-let rbColorBO = read("brickcheck:rbcolors", null);
-async function ensureRBColors() {
-  if (rbColorBO && rbColorBO.t > Date.now() - 30 * 864e5) return rbColorBO.m;
+let colorMaps = read("brickcheck:colormaps2", null);
+async function ensureColorMaps() {   // Rebrickable's color list knows each color's Brick Owl and BrickLink numbers
+  if (colorMaps && colorMaps.t > Date.now() - 30 * 864e5) return colorMaps;
   const list = await rbAll("colors/?page_size=1000");
-  const m = {};
-  list.forEach(c => { const e = c.external_ids && c.external_ids.BrickOwl; if (e && e.ext_ids && e.ext_ids.length) m[c.id] = e.ext_ids[0]; });
-  rbColorBO = { t: Date.now(), m }; write("brickcheck:rbcolors", rbColorBO);
-  return m;
+  const first = (c, k) => { const e = c.external_ids && c.external_ids[k]; return e && e.ext_ids && e.ext_ids.length ? e.ext_ids[0] : null; };
+  const bo = {}, blm = {}, blbo = {}, names = {}, rbOfBO = {};
+  list.forEach(c => {
+    const o = first(c, "BrickOwl"), b = first(c, "BrickLink");
+    names[c.id] = { n: c.name, h: c.rgb || "cccccc" };
+    if (o != null) { bo[c.id] = o; if (rbOfBO[o] == null) rbOfBO[o] = c.id; }
+    if (b != null) blm[c.id] = b;
+    if (o != null && b != null) blbo[b] = o;
+  });
+  colorMaps = { t: Date.now(), bo, bl: blm, blbo, names, rbOfBO }; write("brickcheck:colormaps2", colorMaps);
+  return colorMaps;
 }
+const ensureRBColors = async () => (await ensureColorMaps()).bo;
 async function resolveBO(items) {   // sets it.bb (Brick Owl part ID) and it.bc (Brick Owl color number); "" means unknown
   const cm = await ensureRBColors();
   const need = [...new Set(items.filter(i => i.type === "PART" && i.bb == null).map(i => i.no))], base = {};
@@ -478,6 +601,42 @@ async function boBaseFallback(no) {
   const b = d && d.boids && d.boids[0];
   return b ? String(b).split("-")[0] : "";
 }
+async function boBaseFromBL(no) {   // BrickLink part number -> Brick Owl part ID; "" means unknown
+  for (const t of ["bl_item_no", "design_id"]) {
+    const d = await relay("/bo/catalog/id_lookup?id=" + encodeURIComponent(no) + "&type=Part&id_type=" + t);
+    if (d && d.error) throw new Error(typeof d.error === "string" ? d.error : "Brick Owl error");
+    const b = d && d.boids && d.boids[0];
+    if (b) return String(b).split("-")[0];
+  }
+  return "";
+}
+async function resolveBOforBL(items) {   // BrickLink inventories priced by Brick Owl: sets it.bb and it.bc
+  const cm = await ensureColorMaps();
+  const need = [...new Set(items.filter(i => i.type === "PART" && i.bb == null).map(i => i.no))], base = {};
+  let next = 0, ok = 0, firstErr = null;
+  const w = async () => { while (next < need.length) { const no = need[next++]; try { base[no] = await boBaseFromBL(no); ok++; } catch (e) { firstErr = firstErr || e; } } };
+  await Promise.all([w(), w(), w()]);
+  if (need.length && !ok && firstErr) throw firstErr;
+  for (const it of items) {
+    if (it.type !== "PART") continue;
+    if (it.bb == null && base[it.no] != null) it.bb = base[it.no];
+    if (it.bc == null) it.bc = cm.blbo[it.colorId] != null ? cm.blbo[it.colorId] : "";
+  }
+}
+async function resolveBLforRB(items) {   // Rebrickable inventories priced by BrickLink: sets it.lp (BrickLink part number) and it.lc (BrickLink color ID)
+  const cm = await ensureColorMaps();
+  const need = [...new Set(items.filter(i => i.type === "PART" && i.lp == null && !/^BO-/.test(i.no)).map(i => i.no))], base = {};
+  for (let k = 0; k < need.length; k += 40) {
+    const chunk = need.slice(k, k + 40);
+    const res = await rbAll(`parts/?part_nums=${chunk.map(encodeURIComponent).join(",")}&inc_part_details=1&page_size=1000`);
+    res.forEach(p => { const b = p.external_ids && p.external_ids.BrickLink; if (b && b.length) base[p.part_num] = String(b[0]); });
+  }
+  for (const it of items) {
+    if (it.type !== "PART") continue;
+    if (it.lp == null) it.lp = /^BO-/.test(it.no) ? "" : base[it.no] || it.no;
+    if (it.lc == null) it.lc = cm.bl[it.colorId] != null ? cm.bl[it.colorId] : "";
+  }
+}
 async function boPrice(boid, force) {
   const k = "bo|" + boid, c = priceCache[k];
   if (!force && c && c.t > Date.now() - 14 * 864e5) return c;
@@ -488,27 +647,45 @@ async function boPrice(boid, force) {
   priceCache[k] = out;
   return out;
 }
-async function loadBOPrices(recId, force) {
-  const rec = store.inv[recId];
-  if (!rec || isBL(rec) || prefs.priceSource !== "bo" || !relayOn() || ui.prices) return;
+/* Prices for the elements marked Missing, from either site, for either kind of inventory.
+   (A BrickLink inventory priced by BrickLink prices every element instead; see loadPrices.) */
+async function loadMissingPrices(recId, force) {
+  const rec = store.inv[recId], src = prefs.priceSource;
+  if (!rec || !relayOn() || ui.prices || src === "off" || (isBL(rec) && src === "bl")) return;
   const stale = Date.now() - 14 * 864e5;
-  const targets = rec.items.filter(i => i.miss > 0 && i.type === "PART" && (force || i.pT == null || i.pT < stale));
+  const targets = rec.items.filter(i => i.miss > 0 && i.type === "PART" && (force || i.pT == null || i.pT < stale || i.pS !== src));
   if (!targets.length) return;
   ui.prices = { recId, done: 0, total: targets.length, err: "" }; updProgress();
+  const none = { n: null, u: null };
   try {
-    await resolveBO(targets);
-    for (const it of targets) if (it.bb === "") { try { it.bb = await boBaseFallback(it.no); } catch (e) {} }
-    const fx = (await getFx()).rate;
+    let priceFor;
+    if (src === "bo") {
+      if (isBL(rec)) await resolveBOforBL(targets);
+      else { await resolveBO(targets); for (const it of targets) if (it.bb === "") { try { it.bb = await boBaseFallback(it.no); } catch (e) {} } }
+      const fx = (await getFx()).rate;
+      priceFor = async it => {
+        if (!(it.bb && it.bc !== "" && it.bc != null)) return none;
+        const p = await boPrice(`${it.bb}-${it.bc}`, force);
+        return { n: p.n != null ? p.n * fx : null, u: p.u != null ? p.u * fx : null };
+      };
+    } else {
+      if (!isBL(rec)) await resolveBLforRB(targets);
+      priceFor = async it => {
+        const no = isBL(rec) ? it.no : it.lp, color = isBL(rec) ? it.colorId : it.lc;
+        if (!no || color === "" || color == null) return none;
+        try {
+          const [n, u] = await Promise.all([priceOne("PART", no, color, "N", force), priceOne("PART", no, color, "U", force)]);
+          return { n, u };
+        } catch (e) { if (/no item with that number/i.test(e.message)) return none; throw e; }
+      };
+    }
     let next = 0;
     const worker = async () => {
       while (next < targets.length && !ui.prices.err) {
         const it = targets[next++];
         try {
-          if (it.bb && it.bc !== "" && it.bc != null) {
-            const p = await boPrice(`${it.bb}-${it.bc}`, force);
-            it.pN = p.n != null ? p.n * fx : null; it.pU = p.u != null ? p.u * fx : null;
-          } else { it.pN = null; it.pU = null; }
-          it.pT = Date.now();
+          const r = await priceFor(it);
+          it.pN = r.n; it.pU = r.u; it.pT = Date.now(); it.pS = src; refreshItem(it);
         } catch (e) { ui.prices.err = e.message; }
         ui.prices.done++; updProgress();
       }
@@ -520,9 +697,14 @@ async function loadBOPrices(recId, force) {
   if (err) toast("Prices stopped: " + err);
   if (ui.screen === "report") render(true);
 }
+function loadPricesAny(recId, force) {
+  const rec = store.inv[recId];
+  if (!rec || prefs.priceSource === "off") return Promise.resolve();
+  return isBL(rec) && prefs.priceSource === "bl" ? loadPrices(recId, force) : loadMissingPrices(recId, force);
+}
 async function loadPrices(recId, force) {
-  if (!relayOn() || ui.prices || prefs.priceSource === "off" || !store.inv[recId] || !isBL(store.inv[recId])) return;
-  const ids = store.inv[recId].items.filter(i => force || i.pT == null).map(i => i.id);
+  if (!relayOn() || ui.prices || prefs.priceSource !== "bl" || !store.inv[recId] || !isBL(store.inv[recId])) return;
+  const ids = store.inv[recId].items.filter(i => force || i.pT == null || i.pS !== "bl").map(i => i.id);
   if (!ids.length) return;
   ui.prices = { recId, done: 0, total: ids.length, err: "" }; updProgress();
   let next = 0;
@@ -534,7 +716,7 @@ async function loadPrices(recId, force) {
       try {
         const [pn, pu] = await Promise.all([priceOne(it0.type, it0.no, it0.colorId, "N", force), priceOne(it0.type, it0.no, it0.colorId, "U", force)]);
         const it = store.inv[recId] && store.inv[recId].items.find(x => x.id === id);
-        if (it) { it.pN = pn; it.pU = pu; it.pT = Date.now(); refreshItem(it); }
+        if (it) { it.pN = pn; it.pU = pu; it.pT = Date.now(); it.pS = "bl"; refreshItem(it); }
       } catch (e) { ui.prices.err = e.message; }
       ui.prices.done++;
       if (ui.prices.done % 25 === 0) { persist(); write(PCKEY, priceCache); }
@@ -552,7 +734,7 @@ async function loadPrices(recId, force) {
 /* ---------- sync ---------- */
 function mergeItem(a, b) {
   const s = (a.t || 0) >= (b.t || 0) ? a : b, p = (a.pT || 0) >= (b.pT || 0) ? a : b;
-  return { ...s, pN: p.pN, pU: p.pU, pT: p.pT };
+  return { ...s, pN: p.pN, pU: p.pU, pT: p.pT, pS: p.pS };
 }
 function mergeRec(x, y) {
   const [nw, od] = (y.updated || 0) > (x.updated || 0) ? [y, x] : [x, y];
@@ -571,6 +753,7 @@ function applyRemote(d) {
   for (const [id, t] of Object.entries(d.deleted || {})) store.deleted[id] = Math.max(store.deleted[id] || 0, t);
   for (const [id, r] of Object.entries(d.inv || {})) { if (!r) continue; const cur = store.inv[id]; store.inv[id] = cur ? mergeRec(cur, r) : r; }
   for (const id of Object.keys(store.deleted)) if (store.inv[id] && store.deleted[id] >= (store.inv[id].updated || 0)) delete store.inv[id];
+  normPS();
 }
 let syncTimer = null, syncing = false, fullNext = true;
 function syncChip() {
@@ -616,7 +799,7 @@ function stats(items) {
   for (const i of items) {
     if (i.done || i.miss) res++;
     if (i.done && !i.miss) comp++;
-    if (i.miss) { mp += i.miss; ml++; if (i.pU != null) vu += i.miss * i.pU; else unk++; if (i.pN != null) vn += i.miss * i.pN; }
+    if (i.miss) { mp += i.miss; ml++; const pu = pv(i, "pU"), pn = pv(i, "pN"); if (pu != null) vu += i.miss * pu; else unk++; if (pn != null) vn += i.miss * pn; }
   }
   const n = items.length;
   return { lines: n, res, comp, mp, ml, vu, vn, unk, pct: n ? Math.round(res / n * 100) : 0, pctG: n ? comp / n * 100 : 0, pctR: n ? ml / n * 100 : 0 };
@@ -647,7 +830,7 @@ function sortItems(a) {
     for (const sk of keys) {
       const [k, d] = sk.split(":"), dir = d === "desc" ? -1 : 1;
       if (k === "vu" || k === "vn") {
-        const f = k === "vu" ? "pU" : "pN", px = x[f], py = y[f];
+        const f = k === "vu" ? "pU" : "pN", px = pv(x, f), py = pv(y, f);
         if (px == null && py == null) continue;
         if (px == null) return 1;
         if (py == null) return -1;
@@ -772,18 +955,18 @@ function settingsHTML() {
   </div>
   <h2>Inventory source</h2>
   <div class="card">
-    <span class="seg">${[["rb", "Rebrickable"], ["bl", "BrickLink"]].map(([v, l]) => `<button data-act="source" data-v="${v}" class="${prefs.source === v ? "on" : ""}">${l}</button>`).join("")}</span>
-    <p class="sub" style="margin:8px 0 0;font-size:14px">Where the element list for a new inventory comes from. Each inventory keeps the source it started with.</p>
+    <span class="seg">${[["bl", "BrickLink"], ["bo", "Brick Owl"], ["rb", "Rebrickable"]].map(([v, l]) => `<button data-act="source" data-v="${v}" class="${prefs.source === v ? "on" : ""}">${l}</button>`).join("")}</span>
+    <p class="sub" style="margin:8px 0 0;font-size:14px">Where the element list for a new inventory comes from. Each inventory keeps the source it started with. Brick Owl supplies the list and counts, and Rebrickable supplies names and pictures, so it needs both on the relay. Parts Rebrickable doesn’t recognize show Brick Owl numbers only.</p>
   </div>
   <h2>Prices</h2>
   <div class="card">
     <span class="seg">
-      <button data-act="pricesrc" data-v="bo" class="${prefs.priceSource === "bo" ? "on" : ""}">Brick Owl</button>
       <button data-act="pricesrc" data-v="bl" class="${prefs.priceSource === "bl" ? "on" : ""}">BrickLink</button>
+      <button data-act="pricesrc" data-v="bo" class="${prefs.priceSource === "bo" ? "on" : ""}">Brick Owl</button>
       <button data-act="pricesrc" data-v="off" class="${prefs.priceSource === "off" ? "on" : ""}">Off</button>
     </span>
-    <p class="sub" style="margin:8px 0 0;font-size:14px">Adds replacement prices to the Missing pieces report: the 6-month average for new and used elements, converted to dollars. Brick Owl doesn’t say whether its averages come from sales or listings. Brick Owl prices need your Brick Owl key (BO_KEY) set up on the relay.</p>
-    <p class="sub" style="margin:8px 0 0;font-size:14px">Inventories that start from BrickLink always show BrickLink’s own prices, unless Prices is Off. Inventories that start from Rebrickable get prices only when Brick Owl is selected.</p>
+    <p class="sub" style="margin:8px 0 0;font-size:14px">Adds replacement prices to the Missing pieces report, from either site, for any inventory. BrickLink: 6-month average sold prices in dollars. Brick Owl: 6-month average for new and used elements, converted from pounds to dollars (Brick Owl doesn’t say whether its averages come from sales or listings).</p>
+    <p class="sub" style="margin:8px 0 0;font-size:14px">BrickLink prices need your four BrickLink keys on the relay, and Brick Owl prices need your Brick Owl key (BO_KEY). A BrickLink inventory priced by BrickLink shows a price on every element. Otherwise only the elements marked Missing are priced. Changing this setting re-prices an inventory the next time you open it or tap Refresh prices.</p>
   </div>
   <h2>Sticker sheets</h2>
   <div class="card">
@@ -910,7 +1093,7 @@ function listHTML(rec) {
 }
 function itemHTML(it, rec) {
   const ok = it.done, bad = it.miss > 0, lot = rec.sets.length > 1;
-  const px = !isBL(rec) || prefs.priceSource === "off" ? "" : it.pT == null ? (ui.prices ? "Loading prices…" : "No prices yet") : `New ${money(it.pN)}, used ${money(it.pU)}`;
+  const px = prefs.priceSource === "off" ? "" : pDone(it) ? `New ${money(it.pN)}, used ${money(it.pU)}` : (isBL(rec) && prefs.priceSource === "bl") || it.miss > 0 ? (ui.prices ? "Loading prices…" : "No prices yet") : "";
   return `<div class="item ${ok ? "st-ok" : ""} ${bad ? "st-bad" : ""}" data-id="${esc(it.id)}">
     <div class="pic"><img loading="lazy" class="${darkClass(it.hex)}" src="${esc(it.img || imgURL(it.type, it.no, it.colorId))}" alt="" onerror="this.style.visibility='hidden'"></div>
     <div class="meta"><span class="qline"><span class="qty">${it.qty}×</span><b>${esc(it.no)}</b></span><span class="nm">${esc(it.name)}</span>
@@ -971,7 +1154,8 @@ function reportHTML(rec) {
   </div>
   <p class="sub" id="rprog" style="margin-top:0">${ui.prices && ui.prices.recId === rec.id ? `Loading prices… ${ui.prices.done} of ${ui.prices.total}` : ""}</p>
   ${st.mp && showP(rec) && st.unk ? `<p class="sub" style="margin-top:0">${st.unk} element${st.unk === 1 ? "" : "s"} without price data.</p>` : ""}
-  ${st.mp && showP(rec) && !isBL(rec) ? `<p class="sub" style="margin-top:0">Prices: 6-month averages from <a href="https://www.brickowl.com" target="_blank" rel="noopener">Brick Owl</a>, converted from pounds at about $${(fxCache ? fxCache.rate : 1.34).toFixed(2)} per £1${fxCache && fxCache.approx ? " (approximate rate)" : ""}.</p>` : ""}
+  ${st.mp && showP(rec) && prefs.priceSource === "bl" ? `<p class="sub" style="margin-top:0">Prices: 6-month average sold prices from <a href="https://www.bricklink.com" target="_blank" rel="noopener">BrickLink</a>, in US dollars.</p>` : ""}
+  ${st.mp && showP(rec) && prefs.priceSource === "bo" ? `<p class="sub" style="margin-top:0">Prices: 6-month averages from <a href="https://www.brickowl.com" target="_blank" rel="noopener">Brick Owl</a>, converted from pounds at about $${(fxCache ? fxCache.rate : 1.34).toFixed(2)} per £1${fxCache && fxCache.approx ? " (approximate rate)" : ""}.</p>` : ""}
   ${rec.notes ? `<p>${esc(rec.notes).replace(/\n/g, "<br>")}</p>` : ""}
   ${miss.length ? `<div class="rlist">${miss.map(i => `
     <div class="rrow">
@@ -982,7 +1166,7 @@ function reportHTML(rec) {
         <div class="rname">${esc(i.name)}</div>
         ${i.fig ? `<div class="rsub">Minifig: ${esc(i.fig)}</div>` : ""}
         ${lot ? `<div class="rsub">Set ${esc(i.src)}</div>` : ""}
-        ${showP(rec) ? `<div class="rsub">${i.pT == null ? (ui.prices ? "Loading prices…" : "No price yet") : `Used ${money(i.pU)} each · New ${money(i.pN)} each`}</div>` : ""}
+        ${showP(rec) ? `<div class="rsub">${!pDone(i) ? (ui.prices ? "Loading prices…" : "No price yet") : `Used ${money(i.pU)} each · New ${money(i.pN)} each`}</div>` : ""}
       </div>
       <div class="rmiss"><span class="rbadge">${i.miss}</span><span class="rof">of ${i.qty}</span></div>
     </div>`).join("")}</div>` : `<p class="sub">Nothing marked missing.</p>`}`;
@@ -1009,15 +1193,15 @@ document.addEventListener("click", async e => {
       const v = $("#setnum").value, lb = $("#label").value; if (!v.trim() || ui.busy) return;
       const restore = () => { $("#setnum").value = v; $("#label").value = lb; };
       ui.busy = true; ui.error = ""; render(); restore();
-      try { const id = await startInventory(v, lb, !!ui.startAll); ui.busy = false; ui.startAll = false; openRec(id); loadPrices(id); }
+      try { const id = await startInventory(v, lb, !!ui.startAll); ui.busy = false; ui.startAll = false; openRec(id); loadPricesAny(id); }
       catch (err) { ui.busy = false; ui.error = err.message; render(); restore(); }
       break;
     }
-    case "open": openRec(el.dataset.id); loadPrices(el.dataset.id); break;
+    case "open": openRec(el.dataset.id); loadPricesAny(el.dataset.id); break;
     case "home": ui.screen = "home"; ui.error = ""; ui.setMsg = ""; render(); break;
     case "settings": ui.screen = "settings"; render(); break;
     case "back": ui.screen = "inv"; render(); break;
-    case "report": ui.screen = "report"; render(); loadBOPrices(rec.id); break;
+    case "report": ui.screen = "report"; render(); loadPricesAny(rec.id); break;
     case "print": window.print(); break;
     case "view": prefs.view = el.dataset.v; savePrefs(); render(true); break;
     case "pricesrc": prefs.priceSource = el.dataset.v; savePrefs(); render(true); break;
@@ -1028,7 +1212,7 @@ document.addEventListener("click", async e => {
     case "fam": ui.fam = el.dataset.c; renderChips(); renderList(); break;
     case "color": ui.color = el.dataset.c; renderChips(); renderList(); break;
     case "finish": rec.status = rec.status === "complete" ? "progress" : "complete"; touch(rec); render(true); toast(rec.status === "complete" ? "Inventory marked finished" : "Inventory reopened"); break;
-    case "reprice": if (!relayOn()) toast("Connect the relay in Settings first."); else if (ui.prices) toast("Prices are already loading."); else if (isBL(rec)) loadPrices(rec.id, true); else if (prefs.priceSource === "bl") toast("Rebrickable inventories get prices only from Brick Owl. Choose Brick Owl in Settings."); else if (prefs.priceSource !== "bo") toast("Prices are turned off in Settings."); else { loadBOPrices(rec.id, true); toast("Refreshing prices for missing elements"); } break;
+    case "reprice": if (!relayOn()) toast("Connect the relay in Settings first."); else if (ui.prices) toast("Prices are already loading."); else if (prefs.priceSource === "off") toast("Prices are turned off in Settings."); else { loadPricesAny(rec.id, true); toast("Refreshing prices"); } break;
     case "reset": if (confirm("Clear every Complete and Missing mark for this inventory?")) { const t = Date.now(); rec.items.forEach(i => { i.done = false; i.miss = 0; i.t = t; }); rec.status = "progress"; touch(rec); render(true); } break;
     case "editlabel": {
       const v = prompt("Description for this inventory (for example, Purchased on eBay 11/7/26):", rec.label || "");
@@ -1049,7 +1233,7 @@ document.addEventListener("click", async e => {
     case "addlot": {
       const v = $("#lotnum").value; if (!v.trim() || ui.busy) return;
       ui.busy = true; ui.lotErr = ""; render(true);
-      try { const res = await addToLot(rec.id, v); ui.busy = false; render(true); if (res) { toast(res === "copy" ? "Added another copy of " + normSet(v) : "Added " + normSet(v) + " to this lot"); loadPrices(rec.id); } }
+      try { const res = await addToLot(rec.id, v); ui.busy = false; render(true); if (res) { toast(res === "copy" ? "Added another copy of " + normSet(v) : "Added " + normSet(v) + " to this lot"); loadPricesAny(rec.id); } }
       catch (err) { ui.busy = false; ui.lotErr = err.message; render(true); $("#lotnum").value = v; }
       break;
     }
@@ -1059,7 +1243,13 @@ document.addEventListener("click", async e => {
       try {
         const d = await relay("/"); if (d.error) throw new Error(d.error);
         if (!d.sync) throw new Error("The relay has no KV namespace bound as SYNC.");
-        if (prefs.source === "bl") {
+        if (prefs.source === "bo") {
+          if (!d.brickowl) throw new Error("The relay doesn’t have a Brick Owl key yet. Add the BO_KEY secret on Cloudflare, and update the relay code.");
+          if (!d.rebrickable) throw new Error("Brick Owl inventories also need Rebrickable (for names and pictures). Add the RB_KEY secret on Cloudflare.");
+          await rb("colors/?page_size=1");
+          const t = await bo("catalog/id_lookup?id=70922-1&type=Set&id_type=set_number");
+          if (!(t.boids && t.boids.length)) throw new Error("Brick Owl answered, but its set lookup returned nothing.");
+        } else if (prefs.source === "bl") {
           if (!d.bricklink) throw new Error("The relay doesn’t have BrickLink keys yet. Switch the data source to Rebrickable, or add the BrickLink secrets.");
           colors = null; await ensureColors();
         } else {
@@ -1090,7 +1280,7 @@ document.addEventListener("click", async e => {
     case "import": $("#importfile").click(); break;
     case "wanted": {
       if (!isBL(rec)) {
-        const csv = ["Part,Color,Quantity"].concat(liveItems(rec).filter(i => i.miss > 0 && i.type === "PART").map(i => `${i.no},${i.colorId},${i.miss}`)).join("\n");
+        const csv = ["Part,Color,Quantity"].concat(liveItems(rec).filter(i => i.miss > 0 && i.type === "PART" && !/^BO-/.test(i.no)).map(i => `${i.no},${i.colorId},${i.miss}`)).join("\n");
         try { await navigator.clipboard.writeText(csv); toast("Copied. On Rebrickable, create a new list and import it."); }
         catch (err) { prompt("Copy this:", csv); }
         break;
