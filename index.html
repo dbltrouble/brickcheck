@@ -439,6 +439,7 @@ async function priceOne(type, no, color, cond, force) {
   return v;
 }
 /* Brick Owl prices for Rebrickable inventories: Rebrickable supplies the Brick Owl IDs, Brick Owl supplies the 6-month averages. */
+const APP_VERSION = "1.1", APP_VERSION_DATE = "Nov 29, 2026";
 const showP = rec => isBL(rec) ? prefs.priceSource !== "off" : prefs.priceSource === "bo";
 let fxCache = read("brickcheck:fx", null);
 async function getFx() {
@@ -778,11 +779,11 @@ function settingsHTML() {
   <div class="card">
     <span class="seg">
       <button data-act="pricesrc" data-v="bo" class="${prefs.priceSource === "bo" ? "on" : ""}">Brick Owl</button>
-      <button disabled title="Coming later">BrickLink (later)</button>
+      <button data-act="pricesrc" data-v="bl" class="${prefs.priceSource === "bl" ? "on" : ""}">BrickLink</button>
       <button data-act="pricesrc" data-v="off" class="${prefs.priceSource === "off" ? "on" : ""}">Off</button>
     </span>
     <p class="sub" style="margin:8px 0 0;font-size:14px">Adds replacement prices to the Missing pieces report: the 6-month average for new and used elements, converted to dollars. Brick Owl doesn’t say whether its averages come from sales or listings. Brick Owl prices need your Brick Owl key (BO_KEY) set up on the relay.</p>
-    <p class="sub" style="margin:8px 0 0;font-size:14px">BrickLink prices for Rebrickable inventories are coming later. Inventories that start from BrickLink show BrickLink’s own prices, unless Prices is Off.</p>
+    <p class="sub" style="margin:8px 0 0;font-size:14px">Inventories that start from BrickLink always show BrickLink’s own prices, unless Prices is Off. Inventories that start from Rebrickable get prices only when Brick Owl is selected.</p>
   </div>
   <h2>Sticker sheets</h2>
   <div class="card">
@@ -806,7 +807,8 @@ function settingsHTML() {
       <input type="file" id="importfile" accept="application/json,.json" hidden>
     </div>
     <p class="sub" style="margin:10px 0 0;font-size:14px">Restoring merges the file with what’s here; the newest change to each element wins.</p>
-  </div>`;
+  </div>
+  <p class="sub" style="margin:18px 0 6px;text-align:center;font-size:13px">BrickCheck version ${APP_VERSION} · ${APP_VERSION_DATE}</p>`;
 }
 
 function sortSelects() {
@@ -1026,7 +1028,7 @@ document.addEventListener("click", async e => {
     case "fam": ui.fam = el.dataset.c; renderChips(); renderList(); break;
     case "color": ui.color = el.dataset.c; renderChips(); renderList(); break;
     case "finish": rec.status = rec.status === "complete" ? "progress" : "complete"; touch(rec); render(true); toast(rec.status === "complete" ? "Inventory marked finished" : "Inventory reopened"); break;
-    case "reprice": if (!relayOn()) toast("Connect the relay in Settings first."); else if (ui.prices) toast("Prices are already loading."); else if (isBL(rec)) loadPrices(rec.id, true); else if (prefs.priceSource !== "bo") toast("Prices are turned off in Settings."); else { loadBOPrices(rec.id, true); toast("Refreshing prices for missing elements"); } break;
+    case "reprice": if (!relayOn()) toast("Connect the relay in Settings first."); else if (ui.prices) toast("Prices are already loading."); else if (isBL(rec)) loadPrices(rec.id, true); else if (prefs.priceSource === "bl") toast("Rebrickable inventories get prices only from Brick Owl. Choose Brick Owl in Settings."); else if (prefs.priceSource !== "bo") toast("Prices are turned off in Settings."); else { loadBOPrices(rec.id, true); toast("Refreshing prices for missing elements"); } break;
     case "reset": if (confirm("Clear every Complete and Missing mark for this inventory?")) { const t = Date.now(); rec.items.forEach(i => { i.done = false; i.miss = 0; i.t = t; }); rec.status = "progress"; touch(rec); render(true); } break;
     case "editlabel": {
       const v = prompt("Description for this inventory (for example, Purchased on eBay 11/7/26):", rec.label || "");
